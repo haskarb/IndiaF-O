@@ -1,0 +1,24 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local app state, secrets & caches
+.env
+.env.*
+!.env.example
+data/*.json
+.cache/
+
+# Local agent tooling
+.agents/
+.claude/
+skills-lock.json
+
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
