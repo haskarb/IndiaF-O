@@ -43,6 +43,19 @@ def _coerce_date(raw: Any) -> date | None:
     return None
 
 
+def _match_expiry(expiries: list[date], target: date) -> date:
+    """Resolve `target` against available NFO expiries (exact -> same month -> >= target -> nearest)."""
+    if target in expiries:
+        return target
+    same_month = [e for e in expiries if (e.year, e.month) == (target.year, target.month)]
+    if same_month:
+        return min(same_month, key=lambda e: abs((e - target).days))
+    after = [e for e in expiries if e >= target]
+    if after:
+        return min(after)
+    return min(expiries, key=lambda e: abs((e - target).days))
+
+
 class InstrumentDirectory:
     """In-memory index over Zerodha Kite NSE and NFO instrument dumps."""
 
@@ -131,15 +144,12 @@ class InstrumentDirectory:
         return future[0] if future else expiries[-1]
 
     def active_future(self, symbol: str, expiry: date) -> NfoContractSpec | None:
-        """Return the NFO monthly futures contract at or nearest after `expiry`."""
+        """Return the NFO monthly futures contract matching `expiry` (or nearest valid series)."""
         specs = self._futures_by_underlying.get(symbol.upper(), [])
         if not specs:
             return None
-        exact = [s for s in specs if s.expiry == expiry]
-        if exact:
-            return exact[0]
-        after = [s for s in specs if s.expiry >= expiry]
-        return after[0] if after else specs[-1]
+        matched = _match_expiry(sorted({s.expiry for s in specs}), expiry)
+        return next(s for s in specs if s.expiry == matched)
 
     def option_contracts(
         self,
@@ -170,14 +180,16 @@ class InstrumentDirectory:
         strike: float,
         option_type: OptionType,
     ) -> NfoContractSpec | None:
-        """Look up the exact NFO option `NfoContractSpec` for order staging."""
-        specs = [
+        """Look up the closest NFO option `NfoContractSpec` for order staging."""
+        type_specs = [
             s
             for s in self._options_by_underlying.get(symbol.upper(), [])
-            if s.expiry == expiry and s.instrument_type == option_type
+            if s.instrument_type == option_type
         ]
-        if not specs:
+        if not type_specs:
             return None
+        matched_expiry = _match_expiry(sorted({s.expiry for s in type_specs}), expiry)
+        specs = [s for s in type_specs if s.expiry == matched_expiry]
         exact = [s for s in specs if abs(s.strike - strike) < 1e-4]
         if exact:
             return exact[0]

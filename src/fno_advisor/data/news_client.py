@@ -10,6 +10,7 @@ from typing import Callable
 from urllib.parse import quote_plus
 
 import requests
+from requests.adapters import HTTPAdapter
 import yfinance as yf
 
 from fno_advisor.analytics.news import analyze_news, neutral_news_snapshot
@@ -78,14 +79,15 @@ def _default_yf_fetcher(yf_ticker: str) -> tuple[list[dict], date | None]:
     return news_list, earnings_date
 
 
-def _default_rss_fetcher(query: str) -> str:
+def _default_rss_fetcher(query: str, session: requests.Session | None = None) -> str:
     url = (
         "https://news.google.com/rss/search"
         f"?q={quote_plus(query)}&hl=en-IN&gl=IN&ceid=IN:en"
     )
-    resp = requests.get(
+    client = session or requests
+    resp = client.get(
         url,
-        timeout=4.0,
+        timeout=3.0,
         headers={"User-Agent": "Mozilla/5.0 (compatible; FnOAdvisor/0.1)"},
     )
     resp.raise_for_status()
@@ -166,7 +168,17 @@ class NewsClient:
         rss_fetcher: RssFetcher | None = None,
     ) -> None:
         self._yf_fetcher = yf_fetcher or _default_yf_fetcher
-        self._rss_fetcher = rss_fetcher or _default_rss_fetcher
+        if rss_fetcher is not None:
+            self._rss_fetcher = rss_fetcher
+            self._rss_session = None
+        else:
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            sess.headers.update({"User-Agent": "Mozilla/5.0 (compatible; FnOAdvisor/0.1)"})
+            self._rss_session = sess
+            self._rss_fetcher = lambda q: _default_rss_fetcher(q, session=sess)
 
     def fetch_news(self, meta: StockMeta, max_items: int = 8) -> NewsSnapshot:
         now = datetime.now()

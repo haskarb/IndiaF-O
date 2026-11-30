@@ -9,6 +9,7 @@ from typing import Literal
 import pandas as pd
 
 OptionType = Literal["CE", "PE"]
+LegType = Literal["CE", "PE", "FUT", "EQ"]
 ChainSource = Literal["kite_live", "nse_live", "bs_estimated", "demo"]
 OIBuildupType = Literal[
     "Long Buildup",
@@ -106,6 +107,12 @@ class TechnicalSnapshot:
     hv60: float
     hv_rank: float
     trend_state: str
+    chop14: float = 50.0
+    efficiency_ratio: float = 0.30
+    entry_trigger: str = "Trend Continuation"
+    ut_bot_trend: Literal["Bullish", "Bearish"] = "Bullish"
+    hurst: float = 0.50
+    zscore_20d: float = 0.0
 
 
 @dataclass
@@ -128,7 +135,7 @@ class DerivativesSnapshot:
 
 @dataclass
 class ScoreBreakdown:
-    """Multi-factor directional conviction score (0–100)."""
+    """6-pillar directional conviction score (0–100)."""
 
     trend_score: float
     momentum_score: float
@@ -136,6 +143,7 @@ class ScoreBreakdown:
     volatility_rr_score: float
     total_score: float
     news_score: float = 5.0
+    quant_score: float = 6.0
 
 
 @dataclass
@@ -185,10 +193,10 @@ class TradePlan:
 
 @dataclass
 class OptionLeg:
-    """Single leg of a multi-leg option strategy."""
+    """Single leg of a multi-leg F&O or equity strategy."""
 
     action: Literal["BUY", "SELL"]
-    option_type: OptionType
+    option_type: LegType
     strike: float
     expiry: date
     premium: float
@@ -203,7 +211,7 @@ class OptionLeg:
 
 @dataclass
 class OptionStrategy:
-    """Evaluated option strategy with payoff metrics and net Greeks."""
+    """Evaluated F&O strategy with payoff metrics, net Greeks, and educational metadata."""
 
     name: str
     bias: BiasLabel
@@ -221,6 +229,14 @@ class OptionStrategy:
     net_vega_inr: float
     est_margin_inr: float
     is_primary: bool = False
+    category: str = "Directional"
+    market_view: str = ""
+    how_it_works: str = ""
+    typical_pop: str = ""
+    risk_reward_shape: str = ""
+    eval_expiry: date | None = None
+    warnings: list[str] = field(default_factory=list)
+    fit_score: float = 0.0
 
 
 @dataclass
@@ -254,4 +270,5 @@ class MarketRegime:
     advance_count: int
     decline_count: int
     source_summary: str
+    nifty_sparkline: list[float] = field(default_factory=list)
     as_of: datetime = field(default_factory=datetime.now)

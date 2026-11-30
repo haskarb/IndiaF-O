@@ -13,6 +13,7 @@ from fno_advisor.models import (
     ChainSource,
     OptionChain,
     OptionContract,
+    OptionLeg,
     OptionStrategy,
     OptionType,
     StockMeta,
@@ -276,6 +277,30 @@ def generate_synthetic_option_chain(
     )
 
 
+def leg_value_at_date(
+    leg: OptionLeg,
+    spot: float,
+    eval_date: date,
+    rate: float = DEFAULT_RISK_FREE_RATE,
+) -> float:
+    """Return theoretical per-share value of `leg` at `eval_date` for underlying price `spot`."""
+    if leg.option_type in ("FUT", "EQ"):
+        return float(spot)
+
+    rem_days = max((leg.expiry - eval_date).days, 0)
+    if rem_days == 0:
+        return max(spot - leg.strike, 0.0) if leg.option_type == "CE" else max(leg.strike - spot, 0.0)
+
+    return bs_price_and_greeks(
+        spot=float(spot),
+        strike=leg.strike,
+        t_years=rem_days / 365.0,
+        rate=rate,
+        iv=max(leg.iv, 0.10),
+        option_type=leg.option_type,
+    ).price
+
+
 def strategy_payoff_curve(
     strategy: OptionStrategy,
     spot_grid: np.ndarray,
@@ -285,35 +310,27 @@ def strategy_payoff_curve(
     """Compute (expiry_pnl_inr, current_pnl_inr) across `spot_grid`."""
     expiry_pnl = np.zeros_like(spot_grid, dtype=float)
     current_pnl = np.zeros_like(spot_grid, dtype=float)
-    t_years = max(eval_dte, 0) / 365.0
+
+    target_expiry = strategy.eval_expiry or min(leg.expiry for leg in strategy.legs)
+    eval_date = target_expiry - timedelta(days=max(eval_dte, 0))
 
     for leg in strategy.legs:
         sign = 1.0 if leg.action == "BUY" else -1.0
         qty = leg.lots * leg.lot_size
 
-        if leg.option_type == "CE":
-            intrinsic = np.maximum(spot_grid - leg.strike, 0.0)
-        else:
-            intrinsic = np.maximum(leg.strike - spot_grid, 0.0)
-        expiry_pnl += sign * (intrinsic - leg.premium) * qty
+        exp_vals = np.array(
+            [leg_value_at_date(leg, float(s), target_expiry, rate) for s in spot_grid],
+            dtype=float,
+        )
+        expiry_pnl += sign * (exp_vals - leg.premium) * qty
 
         if eval_dte <= 0:
-            current_pnl += sign * (intrinsic - leg.premium) * qty
+            current_pnl += sign * (exp_vals - leg.premium) * qty
         else:
-            theo_prices = np.array(
-                [
-                    bs_price_and_greeks(
-                        spot=float(s),
-                        strike=leg.strike,
-                        t_years=t_years,
-                        rate=rate,
-                        iv=max(leg.iv, 0.10),
-                        option_type=leg.option_type,
-                    ).price
-                    for s in spot_grid
-                ],
+            curr_vals = np.array(
+                [leg_value_at_date(leg, float(s), eval_date, rate) for s in spot_grid],
                 dtype=float,
             )
-            current_pnl += sign * (theo_prices - leg.premium) * qty
+            current_pnl += sign * (curr_vals - leg.premium) * qty
 
     return expiry_pnl, current_pnl

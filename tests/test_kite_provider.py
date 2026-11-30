@@ -207,3 +207,83 @@ def test_kite_provider_falls_back_for_historical_if_permission_missing() -> None
     batch = provider.fetch_ohlcv_batch([rel_meta])
     assert "RELIANCE" in batch
     assert len(batch["RELIANCE"]) == 80
+
+
+def test_kite_provider_batches_quotes_across_multiple_symbols(monkeypatch) -> None:
+    exp_pos = date.today() + timedelta(days=24)
+    nse = [
+        {"instrument_token": 738561, "tradingsymbol": "RELIANCE", "name": "RELIANCE", "segment": "NSE"},
+        {"instrument_token": 11536, "tradingsymbol": "TCS", "name": "TCS", "segment": "NSE"},
+    ]
+    nfo = []
+    tok = 900000
+    for sym, spot in (("RELIANCE", 2900.0), ("TCS", 4000.0)):
+        tok += 1
+        nfo.append(
+            {
+                "instrument_token": tok,
+                "tradingsymbol": f"{sym}26DECFUT",
+                "name": sym,
+                "expiry": exp_pos,
+                "strike": 0.0,
+                "lot_size": 250,
+                "instrument_type": "FUT",
+            }
+        )
+        for strike in (spot - 20.0, spot, spot + 20.0):
+            for opt_type in ("CE", "PE"):
+                tok += 1
+                nfo.append(
+                    {
+                        "instrument_token": tok,
+                        "tradingsymbol": f"{sym}26DEC{int(strike)}{opt_type}",
+                        "name": sym,
+                        "expiry": exp_pos,
+                        "strike": strike,
+                        "lot_size": 250,
+                        "instrument_type": opt_type,
+                    }
+                )
+
+    quote_calls: list[list[str]] = []
+
+    class _BatchKite:
+        def instruments(self, exchange: str) -> list[dict]:
+            return nse if exchange == "NSE" else nfo
+
+        def quote(self, keys: list[str]) -> dict[str, dict]:
+            quote_calls.append(list(keys))
+            out: dict[str, dict] = {}
+            for k in keys:
+                if k == "NSE:RELIANCE":
+                    out[k] = {"last_price": 2900.0}
+                elif k == "NSE:TCS":
+                    out[k] = {"last_price": 4000.0}
+                elif k.endswith("FUT"):
+                    out[k] = {"last_price": 2910.0 if "RELIANCE" in k else 4015.0, "oi": 0}
+                else:
+                    out[k] = {"last_price": 60.0, "oi": 50_000, "volume": 10_000, "depth": {}}
+            return out
+
+        def historical_data(self, *args, **kwargs) -> list[dict]:
+            return []
+
+    provider = KiteMarketDataProvider(_BatchKite())
+    metas = resolve_custom_symbols("RELIANCE, TCS")
+    df_rel = pd.DataFrame(
+        {"Open": [2900.0], "High": [2910.0], "Low": [2890.0], "Close": [2900.0], "Volume": [1000.0]},
+        index=pd.bdate_range(end=date.today(), periods=1),
+    )
+    df_tcs = pd.DataFrame(
+        {"Open": [4000.0], "High": [4010.0], "Low": [3990.0], "Close": [4000.0], "Volume": [1000.0]},
+        index=pd.bdate_range(end=date.today(), periods=1),
+    )
+
+    chains = provider.fetch_option_chains_batch(metas, {"RELIANCE": df_rel, "TCS": df_tcs})
+    assert set(chains.keys()) == {"RELIANCE", "TCS"}
+    assert chains["RELIANCE"].source == "kite_live"
+    assert chains["TCS"].source == "kite_live"
+    # All keys across both symbols (<= 200) must be fetched in ONE batched quote() call
+    assert len(quote_calls) == 1
+    assert "NSE:RELIANCE" in quote_calls[0]
+    assert "NSE:TCS" in quote_calls[0]

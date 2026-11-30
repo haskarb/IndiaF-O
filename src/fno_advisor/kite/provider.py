@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -72,6 +73,7 @@ class KiteMarketDataProvider:
         self._directory = directory or InstrumentDirectory.from_kite(kite_client)
         self._fallback = fallback_provider or LiveFreeProvider()
         self._news_client = news_client or NewsClient()
+        self._hist_permission_denied = False
 
     @property
     def directory(self) -> InstrumentDirectory:
@@ -83,26 +85,70 @@ class KiteMarketDataProvider:
         candles = self._kite.historical_data(token, from_dt, to_dt, "day")
         return _candles_to_df(candles)
 
+    @staticmethod
+    def _is_permission_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "permission" in msg or "insufficient" in msg
+
     def fetch_ohlcv_batch(
         self, metas: list[StockMeta], period: str = "1y"
     ) -> dict[str, pd.DataFrame]:
+        if not metas:
+            return {}
+        if self._hist_permission_denied:
+            try:
+                return self._fallback.fetch_ohlcv_batch(metas, period=period)
+            except Exception:
+                return {}
+
         days = _period_to_days(period)
         result: dict[str, pd.DataFrame] = {}
         fallback_needed: list[StockMeta] = []
 
+        # Probe first token with valid instrument_token to detect missing Historical Data add-on immediately
+        remaining: list[StockMeta] = []
+        probed = False
         for meta in metas:
             token = self._directory.spot_token(meta)
             if token is None:
                 fallback_needed.append(meta)
                 continue
-            try:
-                df = self._fetch_token_ohlcv(token, days)
-                if len(df) >= 60:
-                    result[meta.symbol] = df
-                else:
+            if not probed:
+                probed = True
+                try:
+                    df = self._fetch_token_ohlcv(token, days)
+                    if len(df) >= 60:
+                        result[meta.symbol] = df
+                    else:
+                        fallback_needed.append(meta)
+                except Exception as exc:
+                    if self._is_permission_error(exc):
+                        self._hist_permission_denied = True
+                        try:
+                            return self._fallback.fetch_ohlcv_batch(metas, period=period)
+                        except Exception:
+                            return {}
                     fallback_needed.append(meta)
-            except Exception:
-                fallback_needed.append(meta)
+            else:
+                remaining.append(meta)
+
+        if remaining:
+            def _load(m: StockMeta) -> tuple[StockMeta, pd.DataFrame | None]:
+                tok = self._directory.spot_token(m)
+                if tok is None:
+                    return m, None
+                try:
+                    df = self._fetch_token_ohlcv(tok, days)
+                    return m, df if len(df) >= 60 else None
+                except Exception:
+                    return m, None
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for m, df in pool.map(_load, remaining):
+                    if df is not None:
+                        result[m.symbol] = df
+                    else:
+                        fallback_needed.append(m)
 
         if fallback_needed:
             try:
@@ -144,7 +190,7 @@ class KiteMarketDataProvider:
         return nifty_df, vix
 
     def _fetch_futures_oi_change_pct(self, fut_token: int, current_oi: int) -> float | None:
-        if current_oi <= 0:
+        if current_oi <= 0 or self._hist_permission_denied:
             return None
         try:
             to_dt = datetime.now()
@@ -154,45 +200,28 @@ class KiteMarketDataProvider:
                 prev_oi = int(candles[-2].get("oi") or 0)
                 if prev_oi > 0:
                     return round(((current_oi - prev_oi) / prev_oi) * 100.0, 2)
-        except Exception:
-            pass
+        except Exception as exc:
+            if self._is_permission_error(exc):
+                self._hist_permission_denied = True
         return None
 
-    def fetch_option_chain(self, meta: StockMeta, ohlcv: pd.DataFrame) -> OptionChain:
-        close = ohlcv["Close"].astype(float)
-        spot_hist = float(close.iloc[-1])
-
-        expiry = self._directory.positional_expiry(meta.symbol, min_dte=7)
-        if expiry is None:
-            return generate_synthetic_option_chain(
-                meta=meta, spot=spot_hist, hv=0.24, change_pct=0.0, trend_bias=0.0, source="bs_estimated"
-            )
-
-        opt_specs = self._directory.option_contracts(meta.symbol, expiry, spot_hist, num_steps_each_side=10)
-        fut_spec = self._directory.active_future(meta.symbol, expiry)
-        spot_key = self._directory.spot_quote_key(meta)
-
-        quote_keys = [spot_key]
-        if fut_spec is not None:
-            quote_keys.append(f"NFO:{fut_spec.tradingsymbol}")
-        quote_keys.extend(f"NFO:{s.tradingsymbol}" for s in opt_specs)
-
-        quotes: dict[str, dict] = {}
-        try:
-            for batch in _chunked(quote_keys, 200):
-                quotes.update(self._kite.quote(batch))
-        except Exception:
-            return generate_synthetic_option_chain(
-                meta=meta, spot=spot_hist, hv=0.24, change_pct=0.0, trend_bias=0.0, source="bs_estimated"
-            )
-
+    def _build_chain_from_quotes(
+        self,
+        meta: StockMeta,
+        spot_hist: float,
+        expiry: date,
+        opt_specs: list,
+        fut_spec: Any,
+        spot_key: str,
+        quotes: dict[str, dict],
+        futures_oi_chg_pct: float | None,
+    ) -> OptionChain:
         spot_live = float((quotes.get(spot_key) or {}).get("last_price") or spot_hist)
         dte = max((expiry - date.today()).days, 1)
         t_years = dte / 365.0
 
         futures_price: float | None = None
         futures_oi: int | None = None
-        futures_oi_chg_pct: float | None = None
         lot_size = meta.lot_size
 
         if fut_spec is not None:
@@ -202,8 +231,6 @@ class KiteMarketDataProvider:
             foi = int(fq.get("oi") or 0)
             futures_price = round(fp, 2) if fp > 0 else None
             futures_oi = foi if foi > 0 else None
-            if foi > 0:
-                futures_oi_chg_pct = self._fetch_futures_oi_change_pct(fut_spec.instrument_token, foi)
 
         contracts: list[OptionContract] = []
         for spec in opt_specs:
@@ -272,6 +299,133 @@ class KiteMarketDataProvider:
             futures_oi_change_pct=futures_oi_chg_pct,
             source="kite_live",
             as_of=datetime.now(),
+        )
+
+    def fetch_option_chains_batch(
+        self, metas: list[StockMeta], ohlcv_map: dict[str, pd.DataFrame]
+    ) -> dict[str, OptionChain]:
+        """Batch-fetch NSE spot, NFO futures, and option chain quotes across many symbols."""
+        prepared: list[tuple[StockMeta, float, date, list, Any, str]] = []
+        chains: dict[str, OptionChain] = {}
+        all_keys: list[str] = []
+        seen_keys: set[str] = set()
+
+        def _add_key(k: str) -> None:
+            if k not in seen_keys:
+                seen_keys.add(k)
+                all_keys.append(k)
+
+        for meta in metas:
+            df = ohlcv_map.get(meta.symbol)
+            if df is None or df.empty:
+                continue
+            spot_hist = float(df["Close"].astype(float).iloc[-1])
+            expiry = self._directory.positional_expiry(meta.symbol, min_dte=7)
+            if expiry is None:
+                chains[meta.symbol] = generate_synthetic_option_chain(
+                    meta=meta, spot=spot_hist, hv=0.24, change_pct=0.0, trend_bias=0.0, source="bs_estimated"
+                )
+                continue
+            opt_specs = self._directory.option_contracts(meta.symbol, expiry, spot_hist, num_steps_each_side=10)
+            fut_spec = self._directory.active_future(meta.symbol, expiry)
+            spot_key = self._directory.spot_quote_key(meta)
+            _add_key(spot_key)
+            if fut_spec is not None:
+                _add_key(f"NFO:{fut_spec.tradingsymbol}")
+            for s in opt_specs:
+                _add_key(f"NFO:{s.tradingsymbol}")
+            prepared.append((meta, spot_hist, expiry, opt_specs, fut_spec, spot_key))
+
+        quotes: dict[str, dict] = {}
+        if all_keys:
+            try:
+                for batch in _chunked(all_keys, 200):
+                    quotes.update(self._kite.quote(batch))
+            except Exception:
+                for meta, spot_hist, *_ in prepared:
+                    chains[meta.symbol] = generate_synthetic_option_chain(
+                        meta=meta, spot=spot_hist, hv=0.24, change_pct=0.0, trend_bias=0.0, source="bs_estimated"
+                    )
+                return chains
+
+        # Fetch futures OI % change concurrently where supported
+        oi_changes: dict[str, float | None] = {}
+        if not self._hist_permission_denied:
+            oi_targets = [
+                (
+                    meta.symbol,
+                    fut_spec.instrument_token,
+                    int((quotes.get(f"NFO:{fut_spec.tradingsymbol}") or {}).get("oi") or 0),
+                )
+                for meta, _, _, _, fut_spec, _ in prepared
+                if fut_spec is not None
+                and int((quotes.get(f"NFO:{fut_spec.tradingsymbol}") or {}).get("oi") or 0) > 0
+            ]
+            if oi_targets:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [
+                        (sym, pool.submit(self._fetch_futures_oi_change_pct, tok, foi))
+                        for sym, tok, foi in oi_targets
+                    ]
+                    for sym, fut in futures:
+                        oi_changes[sym] = fut.result()
+
+        for meta, spot_hist, expiry, opt_specs, fut_spec, spot_key in prepared:
+            chains[meta.symbol] = self._build_chain_from_quotes(
+                meta=meta,
+                spot_hist=spot_hist,
+                expiry=expiry,
+                opt_specs=opt_specs,
+                fut_spec=fut_spec,
+                spot_key=spot_key,
+                quotes=quotes,
+                futures_oi_chg_pct=oi_changes.get(meta.symbol),
+            )
+        return chains
+
+    def fetch_option_chain(self, meta: StockMeta, ohlcv: pd.DataFrame) -> OptionChain:
+        close = ohlcv["Close"].astype(float)
+        spot_hist = float(close.iloc[-1])
+
+        expiry = self._directory.positional_expiry(meta.symbol, min_dte=7)
+        if expiry is None:
+            return generate_synthetic_option_chain(
+                meta=meta, spot=spot_hist, hv=0.24, change_pct=0.0, trend_bias=0.0, source="bs_estimated"
+            )
+
+        opt_specs = self._directory.option_contracts(meta.symbol, expiry, spot_hist, num_steps_each_side=10)
+        fut_spec = self._directory.active_future(meta.symbol, expiry)
+        spot_key = self._directory.spot_quote_key(meta)
+
+        quote_keys = [spot_key]
+        if fut_spec is not None:
+            quote_keys.append(f"NFO:{fut_spec.tradingsymbol}")
+        quote_keys.extend(f"NFO:{s.tradingsymbol}" for s in opt_specs)
+
+        quotes: dict[str, dict] = {}
+        try:
+            for batch in _chunked(quote_keys, 200):
+                quotes.update(self._kite.quote(batch))
+        except Exception:
+            return generate_synthetic_option_chain(
+                meta=meta, spot=spot_hist, hv=0.24, change_pct=0.0, trend_bias=0.0, source="bs_estimated"
+            )
+
+        fut_oi_chg_pct: float | None = None
+        if fut_spec is not None:
+            foi = int((quotes.get(f"NFO:{fut_spec.tradingsymbol}") or {}).get("oi") or 0)
+            if foi > 0:
+                fut_oi_chg_pct = self._fetch_futures_oi_change_pct(fut_spec.instrument_token, foi)
+
+        return self._build_chain_from_quotes(
+            meta=meta,
+            spot_hist=spot_hist,
+            expiry=expiry,
+            opt_specs=opt_specs,
+            fut_spec=fut_spec,
+            spot_key=spot_key,
+            quotes=quotes,
+            futures_oi_chg_pct=fut_oi_chg_pct,
         )
 
     def fetch_news(self, meta: StockMeta) -> NewsSnapshot:

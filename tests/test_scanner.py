@@ -256,3 +256,87 @@ def test_scan_universe_integrates_news_score_and_earnings_warnings() -> None:
     for rec in without_news.recommendations:
         assert rec.news is None
         assert rec.score.news_score == 5.0
+
+
+def test_evaluate_snapshot_rescores_capital_without_refetching_provider() -> None:
+    from fno_advisor.scanner import evaluate_snapshot, fetch_market_snapshot
+
+    adapter = _InMemoryAdapter()
+    snapshot = fetch_market_snapshot(adapter, adapter.metas, include_news=True)
+
+    tight = evaluate_snapshot(snapshot, adapter.metas, ScanConfig(capital_inr=500_000.0, risk_pct=1.0))
+    wide = evaluate_snapshot(snapshot, adapter.metas, ScanConfig(capital_inr=2_500_000.0, risk_pct=4.0))
+
+    assert len(tight.recommendations) == len(wide.recommendations) == 4
+    t_bull = next(r for r in tight.recommendations if r.meta.symbol == "BULLCO")
+    w_bull = next(r for r in wide.recommendations if r.meta.symbol == "BULLCO")
+    assert w_bull.trade_plan.max_risk_inr > t_bull.trade_plan.max_risk_inr
+    assert w_bull.trade_plan.suggested_lots >= t_bull.trade_plan.suggested_lots
+
+
+def test_high_conviction_directional_setup_includes_futures_in_recommended_strategies() -> None:
+    adapter = _InMemoryAdapter()
+    bull_meta, _, bear_meta, _ = adapter.metas
+
+    # With sufficient capital & high conviction score (>=65), Long Futures & Short Futures appear
+    high_cap = scan_universe(adapter, [bull_meta, bear_meta], ScanConfig(capital_inr=1_000_000.0))
+    by_sym = {r.meta.symbol: r for r in high_cap.recommendations}
+    assert any(s.name == "Long Futures" for s in by_sym["BULLCO"].strategies)
+    assert any(s.name == "Short Futures" for s in by_sym["BEARCO"].strategies)
+
+    # When capital is below est_futures_margin, Futures are omitted from Recommended strategies
+    low_cap = scan_universe(adapter, [bull_meta], ScanConfig(capital_inr=50_000.0))
+    assert not any(s.name == "Long Futures" for s in low_cap.recommendations[0].strategies)
+
+
+def test_conviction_score_integrates_quant_edge_pillar_and_rewards_hurst_persistence() -> None:
+    adapter = _InMemoryAdapter()
+    dates = adapter.ohlcv["BULLCO"].index
+    n = len(dates)
+
+    # Smooth persistent uptrend (Hurst >= 0.58, low CHOP) vs oscillating choppy range
+    smooth = np.linspace(800.0, 1180.0, n)
+    adapter.ohlcv["TRENDCO"] = pd.DataFrame(
+        {
+            "Open": smooth - 2.0,
+            "High": smooth + 5.0,
+            "Low": smooth - 4.0,
+            "Close": smooth,
+            "Volume": np.full(n, 1_500_000.0),
+        },
+        index=dates,
+    )
+    osc = 950.0 + np.sin(np.arange(n) * 1.2) * 35.0
+    osc[-1] = 1005.0
+    adapter.ohlcv["CHOPCO"] = pd.DataFrame(
+        {
+            "Open": osc - 5.0,
+            "High": osc + 14.0,
+            "Low": osc - 14.0,
+            "Close": osc,
+            "Volume": np.full(n, 1_500_000.0),
+        },
+        index=dates,
+    )
+    trend_meta = StockMeta("TRENDCO", "TRENDCO.NS", "Trend Co", "IT", 500, 20.0)
+    chop_meta = StockMeta("CHOPCO", "CHOPCO.NS", "Chop Co", "IT", 500, 20.0)
+    adapter.fetch_option_chain = lambda meta, ohlcv: _chain_for(  # type: ignore[method-assign]
+        meta, float(ohlcv["Close"].iloc[-1]), iv=0.18, fut_oi_chg_pct=6.5, ce_oi_bias=0.8, pe_oi_bias=1.3
+    )
+
+    res = scan_universe(adapter, [trend_meta, chop_meta], ScanConfig())
+    by_sym = {r.meta.symbol: r for r in res.recommendations}
+    trend_rec = by_sym["TRENDCO"]
+    chop_rec = by_sym["CHOPCO"]
+
+    assert 0.0 <= trend_rec.score.quant_score <= 12.0
+    pillar_sum = (
+        trend_rec.score.trend_score
+        + trend_rec.score.momentum_score
+        + trend_rec.score.derivatives_score
+        + trend_rec.score.volatility_rr_score
+        + trend_rec.score.quant_score
+        + trend_rec.score.news_score
+    )
+    assert abs(trend_rec.score.total_score - round(pillar_sum, 1)) <= 0.2
+    assert trend_rec.score.quant_score > chop_rec.score.quant_score

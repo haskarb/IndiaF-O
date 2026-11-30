@@ -24,6 +24,9 @@ dev = [
     "pytest>=8.3",
 ]
 
+[project.scripts]
+fno-alerts = "fno_advisor.alerts.runner:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/fno_advisor"]
 

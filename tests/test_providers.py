@@ -173,3 +173,26 @@ def test_demo_and_live_provider_fetch_news() -> None:
         news_fetcher=lambda meta: custom_snap,
     )
     assert live.fetch_news(rel_meta) == custom_snap
+
+
+def test_nse_client_circuit_breaker_short_circuits_after_failures(monkeypatch) -> None:
+    from fno_advisor.data.nse_client import NseOptionChainClient
+
+    calls = {"count": 0}
+    client = NseOptionChainClient(timeout_sec=1.0, max_consecutive_failures=2, cooldown_sec=60.0)
+
+    def _fail_get(url, timeout=1.0):
+        calls["count"] += 1
+        raise TimeoutError("NSE timed out")
+
+    monkeypatch.setattr(client._session, "get", _fail_get)
+    meta = resolve_custom_symbols("RELIANCE")[0]
+
+    assert client.fetch_option_chain(meta, 2900.0) is None
+    assert client.fetch_option_chain(meta, 2900.0) is None
+    assert calls["count"] == 2
+
+    # Subsequent calls short-circuit immediately without hitting HTTP
+    for _ in range(5):
+        assert client.fetch_option_chain(meta, 2900.0) is None
+    assert calls["count"] == 2

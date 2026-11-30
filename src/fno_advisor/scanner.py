@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -11,7 +12,13 @@ import pandas as pd
 from fno_advisor.analytics.recommender import score_and_recommend
 from fno_advisor.analytics.technicals import compute_technicals
 from fno_advisor.data.base import MarketDataProvider
-from fno_advisor.models import MarketRegime, StockMeta, StockRecommendation
+from fno_advisor.models import (
+    MarketRegime,
+    NewsSnapshot,
+    OptionChain,
+    StockMeta,
+    StockRecommendation,
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +30,19 @@ class ScanConfig:
     risk_profile: str = "Balanced"
     period: str = "1y"
     include_news: bool = True
+
+
+@dataclass
+class MarketDataSnapshot:
+    """Raw market data payload reusable across different risk/capital evaluations."""
+
+    nifty_df: pd.DataFrame
+    vix: float
+    ohlcv_map: dict[str, pd.DataFrame]
+    chains: dict[str, OptionChain]
+    news_map: dict[str, NewsSnapshot | None]
+    skipped_symbols: list[str]
+    fetched_at: datetime
 
 
 @dataclass
@@ -62,26 +82,88 @@ def _summarize_sources(recs: list[StockRecommendation]) -> str:
     return "Live Spot + BS Est. Chain"
 
 
-def scan_universe(
+def fetch_market_snapshot(
     provider: MarketDataProvider,
     metas: list[StockMeta],
-    config: ScanConfig | None = None,
-) -> ScanResult:
-    """Fetch market data, evaluate every F&O underlying, and rank recommendations."""
-    cfg = config or ScanConfig()
-    nifty_df, vix = provider.fetch_nifty_and_vix(period=cfg.period)
-    ohlcv_map = provider.fetch_ohlcv_batch(metas, period=cfg.period)
+    period: str = "1y",
+    include_news: bool = True,
+    max_workers: int = 8,
+) -> MarketDataSnapshot:
+    """Concurrently fetch NIFTY/VIX, OHLCV, option chains, and optional news."""
+    with ThreadPoolExecutor(max_workers=2) as top_pool:
+        nifty_fut = top_pool.submit(provider.fetch_nifty_and_vix, period)
+        ohlcv_fut = top_pool.submit(provider.fetch_ohlcv_batch, metas, period)
+        nifty_df, vix = nifty_fut.result()
+        ohlcv_map = ohlcv_fut.result()
 
-    recommendations: list[StockRecommendation] = []
+    valid_metas: list[StockMeta] = []
     skipped_symbols: list[str] = []
-
     for meta in metas:
         df = ohlcv_map.get(meta.symbol)
         if df is None or len(df) < 60:
             skipped_symbols.append(meta.symbol)
+        else:
+            valid_metas.append(meta)
+
+    chains: dict[str, OptionChain] = {}
+    news_map: dict[str, NewsSnapshot | None] = {}
+
+    if valid_metas:
+        with ThreadPoolExecutor(max_workers=max(2, max_workers)) as pool:
+            batch_fn = getattr(provider, "fetch_option_chains_batch", None)
+            if callable(batch_fn):
+                batch_chain_future = pool.submit(batch_fn, valid_metas, ohlcv_map)
+                news_futures = (
+                    {m.symbol: pool.submit(provider.fetch_news, m) for m in valid_metas}
+                    if include_news
+                    else {}
+                )
+                chains = batch_chain_future.result()
+                for sym, nf in news_futures.items():
+                    news_map[sym] = nf.result()
+            else:
+                chain_futures = {
+                    m.symbol: pool.submit(provider.fetch_option_chain, m, ohlcv_map[m.symbol])
+                    for m in valid_metas
+                }
+                news_futures = (
+                    {m.symbol: pool.submit(provider.fetch_news, m) for m in valid_metas}
+                    if include_news
+                    else {}
+                )
+                for sym, cf in chain_futures.items():
+                    chains[sym] = cf.result()
+                for sym, nf in news_futures.items():
+                    news_map[sym] = nf.result()
+
+    return MarketDataSnapshot(
+        nifty_df=nifty_df,
+        vix=vix,
+        ohlcv_map=ohlcv_map,
+        chains=chains,
+        news_map=news_map,
+        skipped_symbols=skipped_symbols,
+        fetched_at=datetime.now(),
+    )
+
+
+def evaluate_snapshot(
+    snapshot: MarketDataSnapshot,
+    metas: list[StockMeta],
+    config: ScanConfig | None = None,
+) -> ScanResult:
+    """Score & rank a fetched `MarketDataSnapshot` in pure CPU (<100ms)."""
+    cfg = config or ScanConfig()
+    nifty_df = snapshot.nifty_df
+    vix = snapshot.vix
+    recommendations: list[StockRecommendation] = []
+
+    for meta in metas:
+        df = snapshot.ohlcv_map.get(meta.symbol)
+        chain = snapshot.chains.get(meta.symbol)
+        if df is None or len(df) < 60 or chain is None:
             continue
-        chain = provider.fetch_option_chain(meta, df)
-        news = provider.fetch_news(meta) if cfg.include_news else None
+        news = snapshot.news_map.get(meta.symbol) if cfg.include_news else None
         rec = score_and_recommend(
             meta=meta,
             ohlcv=df,
@@ -96,7 +178,6 @@ def scan_universe(
 
     recommendations.sort(key=lambda r: r.score.total_score, reverse=True)
 
-    # Synthesize market regime
     nifty_spot = 0.0
     nifty_change_pct = 0.0
     nifty_trend = "Sideways"
@@ -116,6 +197,9 @@ def scan_universe(
 
     advances = sum(1 for r in recommendations if r.technicals.change_pct >= 0)
     declines = len(recommendations) - advances
+    nifty_sparkline: list[float] = []
+    if not nifty_df.empty:
+        nifty_sparkline = [round(float(x), 2) for x in nifty_df["Close"].astype(float).tail(30).tolist()]
 
     regime = MarketRegime(
         nifty_spot=nifty_spot,
@@ -126,11 +210,28 @@ def scan_universe(
         advance_count=advances,
         decline_count=declines,
         source_summary=_summarize_sources(recommendations),
+        nifty_sparkline=nifty_sparkline,
         as_of=datetime.now(),
     )
 
     return ScanResult(
         regime=regime,
         recommendations=recommendations,
-        skipped_symbols=skipped_symbols,
+        skipped_symbols=list(snapshot.skipped_symbols),
     )
+
+
+def scan_universe(
+    provider: MarketDataProvider,
+    metas: list[StockMeta],
+    config: ScanConfig | None = None,
+) -> ScanResult:
+    """Fetch market data concurrently, evaluate every F&O underlying, and rank recommendations."""
+    cfg = config or ScanConfig()
+    snapshot = fetch_market_snapshot(
+        provider=provider,
+        metas=metas,
+        period=cfg.period,
+        include_news=cfg.include_news,
+    )
+    return evaluate_snapshot(snapshot, metas, cfg)

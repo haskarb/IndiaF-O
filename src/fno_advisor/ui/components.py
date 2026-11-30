@@ -1,6 +1,8 @@
-"""Formatting helpers, styled badges, and disclaimer UI components."""
+"""Formatting helpers, native Streamlit badges, and disclaimer UI components."""
 
 from __future__ import annotations
+
+from datetime import date
 
 import streamlit as st
 
@@ -8,6 +10,7 @@ from fno_advisor.models import (
     ChainSource,
     NewsSentimentLabel,
     OIBuildupType,
+    OptionStrategy,
     SignalLabel,
 )
 
@@ -52,72 +55,121 @@ def format_lakhs(value: float) -> str:
     return format_inr(value)
 
 
-_SIGNAL_STYLES: dict[SignalLabel, tuple[str, str]] = {
-    "STRONG BUY": ("#064e3b", "#6ee7b7"),
-    "BUY": ("#065f46", "#a7f3d0"),
-    "WATCHLIST": ("#334155", "#cbd5e1"),
-    "SELL / SHORT": ("#7f1d1d", "#fecaca"),
-    "STRONG SHORT": ("#991b1b", "#fca5a5"),
+_SIGNAL_COLORS: dict[SignalLabel, str] = {
+    "STRONG BUY": "green",
+    "BUY": "green",
+    "WATCHLIST": "gray",
+    "SELL / SHORT": "red",
+    "STRONG SHORT": "red",
 }
 
-_OI_STYLES: dict[OIBuildupType, tuple[str, str]] = {
-    "Long Buildup": ("#064e3b", "#6ee7b7"),
-    "Short Covering": ("#1e3a8a", "#93c5fd"),
-    "Short Buildup": ("#7f1d1d", "#fca5a5"),
-    "Long Unwinding": ("#78350f", "#fde68a"),
-    "Neutral": ("#334155", "#cbd5e1"),
+_OI_COLORS: dict[OIBuildupType, str] = {
+    "Long Buildup": "green",
+    "Short Covering": "blue",
+    "Short Buildup": "red",
+    "Long Unwinding": "orange",
+    "Neutral": "gray",
 }
 
-_SOURCE_LABELS: dict[ChainSource, tuple[str, str, str]] = {
-    "kite_live": ("Kite Live", "#047857", "#6ee7b7"),
-    "nse_live": ("NSE Live Chain", "#065f46", "#a7f3d0"),
-    "bs_estimated": ("Live Spot + BS Est. Chain", "#78350f", "#fde68a"),
-    "demo": ("Demo Snapshot", "#312e81", "#c7d2fe"),
+_SOURCE_LABELS: dict[ChainSource, tuple[str, str]] = {
+    "kite_live": ("Kite Live", "green"),
+    "nse_live": ("NSE Live Chain", "green"),
+    "bs_estimated": ("Live Spot + BS Est.", "orange"),
+    "demo": ("Demo Snapshot", "violet"),
 }
 
-_NEWS_STYLES: dict[NewsSentimentLabel, tuple[str, str]] = {
-    "Positive": ("#064e3b", "#6ee7b7"),
-    "Negative": ("#7f1d1d", "#fecaca"),
-    "Neutral": ("#334155", "#cbd5e1"),
+_NEWS_COLORS: dict[NewsSentimentLabel, str] = {
+    "Positive": "green",
+    "Negative": "red",
+    "Neutral": "gray",
+}
+
+_EXIT_ACTION_COLORS: dict[str, str] = {
+    "EXIT NOW": "red",
+    "ROLL / ADJUST": "orange",
+    "BOOK PROFIT": "green",
+    "TRAIL STOP": "violet",
+    "HOLD": "blue",
+}
+
+_TRIGGER_COLORS: dict[str, str] = {
+    "Impulse Breakout": "green",
+    "HA Pullback": "blue",
+    "Trend Continuation": "gray",
+    "Choppy / Range": "orange",
+    "Extended / Wait": "orange",
 }
 
 
-def badge_html(text: str, bg: str, fg: str) -> str:
-    return (
-        f'<span style="background:{bg};color:{fg};padding:2px 9px;border-radius:999px;'
-        f'font-size:0.78rem;font-weight:600;display:inline-block;">{text}</span>'
-    )
+def md_badge(text: str, color: str = "gray") -> str:
+    """Return native Streamlit colored inline badge Markdown."""
+    safe = text.replace("[", "(").replace("]", ")")
+    return f":{color}-badge[{safe}]"
+
+
+def trigger_badge(trigger: str) -> str:
+    """Return a colored badge indicating entry timing & regime trigger."""
+    return md_badge(trigger, _TRIGGER_COLORS.get(trigger, "gray"))
+
+
+def exit_action_badge(action: str) -> str:
+    """Return a colored badge for EXIT NOW / BOOK PROFIT / ROLL / TRAIL STOP / HOLD."""
+    return md_badge(action, _EXIT_ACTION_COLORS.get(action, "gray"))
 
 
 def signal_badge(signal: SignalLabel) -> str:
-    bg, fg = _SIGNAL_STYLES.get(signal, ("#334155", "#cbd5e1"))
-    return badge_html(signal, bg, fg)
+    return md_badge(signal, _SIGNAL_COLORS.get(signal, "gray"))
 
 
 def oi_badge(buildup: OIBuildupType) -> str:
-    bg, fg = _OI_STYLES.get(buildup, ("#334155", "#cbd5e1"))
-    return badge_html(buildup, bg, fg)
+    return md_badge(buildup, _OI_COLORS.get(buildup, "gray"))
 
 
 def source_badge(source: ChainSource) -> str:
-    label, bg, fg = _SOURCE_LABELS.get(source, ("Unknown", "#334155", "#cbd5e1"))
-    return badge_html(label, bg, fg)
+    label, color = _SOURCE_LABELS.get(source, ("Unknown", "gray"))
+    return md_badge(label, color)
 
 
 def news_badge(label: NewsSentimentLabel, score: float | None = None) -> str:
-    bg, fg = _NEWS_STYLES.get(label, ("#334155", "#cbd5e1"))
+    color = _NEWS_COLORS.get(label, "gray")
     txt = f"News: {label}" if score is None else f"News: {label} ({score:+.2f})"
-    return badge_html(txt, bg, fg)
+    return md_badge(txt, color)
 
 
 def event_risk_badge(days_to_earnings: int | None, flags: list[str]) -> str:
     if days_to_earnings is not None and 0 <= days_to_earnings <= 7:
-        return badge_html(f"Results in {days_to_earnings}d", "#7c2d12", "#fed7aa")
+        return md_badge(f"Results in {days_to_earnings}d", "red")
     if days_to_earnings is not None and 8 <= days_to_earnings <= 14:
-        return badge_html(f"Results in {days_to_earnings}d", "#78350f", "#fde68a")
+        return md_badge(f"Results in {days_to_earnings}d", "orange")
     if flags:
-        return badge_html("Catalyst Alert", "#78350f", "#fde68a")
+        return md_badge("Catalyst Alert", "orange")
     return ""
+
+
+def format_contract_month(expiry: date, dte: int) -> str:
+    """Return full F&O contract month, exact expiry date, and DTE."""
+    return f"{expiry.strftime('%b %Y')} · {expiry.strftime('%d %b %Y')} ({dte} DTE)"
+
+
+def format_expiry_compact(expiry: date, dte: int) -> str:
+    """Return compact contract series and expiry label for dense tables."""
+    return f"{expiry.strftime('%b %y')} · {expiry.strftime('%d %b')} ({dte}d)"
+
+
+def expiry_badge(expiry: date, dte: int) -> str:
+    """Return a native blue Streamlit badge showing F&O contract month and expiry."""
+    return md_badge(f"{expiry.strftime('%b %Y')} · Exp {expiry.strftime('%d %b')} ({dte}d)", "blue")
+
+
+def format_strategy_expiry(strategy: OptionStrategy, chain_expiry: date, dte: int) -> str:
+    """Format expiry metadata for single-expiry, calendar, or intraday strategies."""
+    if "Expiry-Day" in strategy.name:
+        return f"0-DTE Intraday ({chain_expiry.strftime('%d %b %Y')})"
+    unique_expiries = sorted({leg.expiry for leg in strategy.legs})
+    if len(unique_expiries) > 1:
+        return " / ".join(f"{e.strftime('%b %Y')} ({e.strftime('%d %b')})" for e in unique_expiries)
+    target = unique_expiries[0] if unique_expiries else chain_expiry
+    return format_contract_month(target, dte)
 
 
 def render_disclaimer() -> None:

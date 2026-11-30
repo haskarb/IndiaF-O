@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from datetime import date, datetime
 from urllib.parse import quote
 
@@ -28,21 +30,46 @@ class NseOptionChainClient:
         "Referer": "https://www.nseindia.com/option-chain",
     }
 
-    def __init__(self, timeout_sec: float = 6.0) -> None:
+    def __init__(
+        self,
+        timeout_sec: float = 3.5,
+        max_consecutive_failures: int = 2,
+        cooldown_sec: float = 120.0,
+    ) -> None:
         self.timeout_sec = timeout_sec
+        self._max_consecutive_failures = max(1, max_consecutive_failures)
+        self._cooldown_sec = max(1.0, cooldown_sec)
         self._session = requests.Session()
         self._session.headers.update(self.HEADERS)
         self._warmed = False
+        self._lock = threading.Lock()
+        self._consecutive_failures = 0
+        self._blocked_until = 0.0
 
     def _ensure_cookies(self) -> None:
-        if self._warmed:
-            return
-        self._session.get(self.BASE_URL, timeout=self.timeout_sec)
-        self._session.get(f"{self.BASE_URL}/option-chain", timeout=self.timeout_sec)
-        self._warmed = True
+        with self._lock:
+            if self._warmed:
+                return
+            self._session.get(self.BASE_URL, timeout=self.timeout_sec)
+            self._session.get(f"{self.BASE_URL}/option-chain", timeout=self.timeout_sec)
+            self._warmed = True
+
+    def _record_failure(self) -> None:
+        with self._lock:
+            self._warmed = False
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self._max_consecutive_failures:
+                self._blocked_until = time.monotonic() + self._cooldown_sec
+
+    def _record_success(self) -> None:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._blocked_until = 0.0
 
     def fetch_option_chain(self, meta: StockMeta, fallback_spot: float = 0.0) -> OptionChain | None:
-        """Fetch positional option chain from NSE; returns None if unreachable or blocked."""
+        """Fetch positional option chain from NSE with circuit-breaker protection."""
+        if time.monotonic() < self._blocked_until:
+            return None
         try:
             self._ensure_cookies()
             endpoint = (
@@ -52,12 +79,15 @@ class NseOptionChainClient:
             )
             resp = self._session.get(endpoint, timeout=self.timeout_sec)
             if resp.status_code != 200:
-                self._warmed = False
+                self._record_failure()
                 return None
             payload = resp.json()
-            return self._parse_payload(meta, payload, fallback_spot)
+            chain = self._parse_payload(meta, payload, fallback_spot)
+            if chain is not None:
+                self._record_success()
+            return chain
         except Exception:
-            self._warmed = False
+            self._record_failure()
             return None
 
     def _parse_payload(

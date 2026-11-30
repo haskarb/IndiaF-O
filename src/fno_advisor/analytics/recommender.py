@@ -239,16 +239,67 @@ def _score_pillars(
     else:
         vol_score += 5.0
 
-    # Clean technical risk-reward headroom
+    # Clean technical risk-reward headroom & CHOP/ER quality
     vol_score += 6.0 if trend >= 20 else (4.0 if trend >= 13 else 2.5)
 
-    # Rebalance technical/derivatives pillars to 90 pts + 10 pts News & Catalysts = 100 pts
-    trend_scaled = round(trend * 28.0 / 30.0, 1)
-    mom_scaled = round(mom * 18.0 / 20.0, 1)
-    deriv_scaled = round(deriv_score * 28.0 / 30.0, 1)
-    vol_scaled = round(vol_score * 16.0 / 20.0, 1)
+    if tech.chop14 < 42.0 and tech.efficiency_ratio >= 0.30:
+        reasons.append(
+            f"Clean trending regime (CHOP {tech.chop14:.1f}, Efficiency Ratio {tech.efficiency_ratio:.2f})."
+        )
+    elif tech.chop14 >= 61.8:
+        warnings.append(
+            f"Choppy rangebound tape (CHOP {tech.chop14:.1f}, ER {tech.efficiency_ratio:.2f}) — avoid chasing breakouts."
+        )
 
-    # 5. External News & Catalysts (0–10; 5.0 neutral baseline)
+    if tech.entry_trigger in ("Impulse Breakout", "HA Pullback"):
+        reasons.append(f"Timing trigger: **{tech.entry_trigger}** aligned with {tech.ut_bot_trend} UT Bot trail.")
+    elif tech.entry_trigger == "Extended / Wait":
+        warnings.append("Price is extended >2.6× ATR from EMA20 — prefer pullback entries.")
+
+    # Rebalance 6 pillars to sum cleanly to 100:
+    # Trend (24) + Momentum (16) + Derivatives (24) + Vol & R:R (14) + Quant Edge (12) + News (10) = 100
+    trend_scaled = round(trend * 24.0 / 30.0, 1)
+    mom_scaled = round(mom * 16.0 / 20.0, 1)
+    deriv_scaled = round(deriv_score * 24.0 / 30.0, 1)
+    vol_scaled = round(vol_score * 14.0 / 20.0, 1)
+
+    # 5. Quant Edge Pillar (0–12): Hurst persistence + CHOP/ER cleanliness + Z20 timing + VRP clarity
+    q_hurst = 0.8
+    if tech.hurst >= 0.58:
+        q_hurst = 4.5
+        reasons.append(f"Quant trend persistence confirmed (Hurst H={tech.hurst:.2f}).")
+    elif tech.hurst >= 0.52:
+        q_hurst = 3.5
+    elif tech.hurst >= 0.45:
+        q_hurst = 2.2
+    else:
+        warnings.append(f"Hurst H={tech.hurst:.2f} indicates mean-reverting regime — prefer spreads/condors over chasing.")
+
+    if tech.chop14 < 42.0 and tech.efficiency_ratio >= 0.30:
+        q_regime = 3.5
+    elif tech.chop14 < 55.0 and tech.efficiency_ratio >= 0.20:
+        q_regime = 2.5
+    elif tech.chop14 < 61.8:
+        q_regime = 1.5
+    else:
+        q_regime = 0.5
+
+    dir_z = tech.zscore_20d if bull else -tech.zscore_20d
+    if -0.2 <= dir_z <= 1.6:
+        q_z = 2.5
+    elif (-1.2 <= dir_z < -0.2) or (1.6 < dir_z <= 2.2):
+        q_z = 1.7
+    elif dir_z > 2.2:
+        q_z = 0.5
+        warnings.append(f"Mean-reversion stretch warning: Z20 at {tech.zscore_20d:+.2f}σ.")
+    else:
+        q_z = 1.0
+
+    vrp_pct = (deriv.atm_iv - tech.hv20) * 100.0
+    q_vrp = 1.5 if abs(vrp_pct) >= 2.0 else 1.0
+    quant_score = round(min(max(q_hurst + q_regime + q_z + q_vrp, 0.0), 12.0), 1)
+
+    # 6. External News & Catalysts (0–10; 5.0 neutral baseline)
     news_score = 5.0
     if news is not None and news.source != "unavailable" and news.items:
         directional_sent = news.sentiment_score if bull else -news.sentiment_score
@@ -263,7 +314,13 @@ def _score_pillars(
             )
 
     total = round(
-        min(max(trend_scaled + mom_scaled + deriv_scaled + vol_scaled + news_score, 0.0), 100.0),
+        min(
+            max(
+                trend_scaled + mom_scaled + deriv_scaled + vol_scaled + quant_score + news_score,
+                0.0,
+            ),
+            100.0,
+        ),
         1,
     )
     breakdown = ScoreBreakdown(
@@ -272,6 +329,7 @@ def _score_pillars(
         derivatives_score=deriv_scaled,
         volatility_rr_score=vol_scaled,
         news_score=news_score,
+        quant_score=quant_score,
         total_score=total,
     )
     return breakdown, reasons, warnings
@@ -401,6 +459,19 @@ def score_and_recommend(
         bias=bias,
         derivatives=deriv,
         max_risk_inr=trade_plan.max_risk_inr,
+        include_futures=(
+            bias in ("Bullish", "Bearish")
+            and score.total_score >= 65.0
+            and capital_inr >= trade_plan.est_futures_margin
+        ),
+        futures_lots=trade_plan.suggested_lots,
+        conviction_score=score.total_score,
+        adx14=tech.adx14,
+        days_to_earnings=news.days_to_earnings if news else None,
+        capital_inr=capital_inr,
+        chop14=tech.chop14,
+        efficiency_ratio=tech.efficiency_ratio,
+        entry_trigger=tech.entry_trigger,
     )
 
     if not reasons:
